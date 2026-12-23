@@ -60,9 +60,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    MATPLOTLIB_AVAILABLE = True
+except ImportError:
+    MATPLOTLIB_AVAILABLE = False
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -205,58 +209,44 @@ def create_film_basis_3dluts(dim: int = 33) -> np.ndarray:
 
 def trilinear_interpolation_numpy(img_rgb: np.ndarray, lut: np.ndarray) -> np.ndarray:
     """
-    高效率 NumPy 向量化 3D LUT 三線性插值 (Trilinear Interpolation)
-    公式對應 Zeng et al., IEEE TPAMI 2022 Section 3.1：
-      給定正規化輸入像素 (r, g, b) ∈ [0, 1]^3，映射至 3D 晶格索引 (x, y, z) ∈ [0, D-1]^3，
-      取相鄰 8 個晶格頂點 C_{i,j,k} 進行三線性加權內插。
-
-    參數：
-      - img_rgb: shape (H, W, 3)，float32，範圍 [0, 1]
-      - lut: shape (3, D, D, D)，float32，範圍 [0, 1]
-    回傳：
-      - out_rgb: shape (H, W, 3)，float32，範圍 [0, 1]
+    高效率且低記憶體的 NumPy 向量化 3D LUT 三線性插值（分段處理以符合雲端 512MB RAM 限制）
     """
     _, dim, _, _ = lut.shape
     scale = dim - 1
+    lut_t = np.transpose(lut, (1, 2, 3, 0)).astype(np.float32, copy=False)
 
-    img_scaled = np.clip(img_rgb, 0.0, 1.0) * scale
-    r = img_scaled[..., 0]
-    g = img_scaled[..., 1]
-    b = img_scaled[..., 2]
+    h, w, _ = img_rgb.shape
+    out = np.empty((h, w, 3), dtype=np.float32)
+    chunk_rows = 128
 
-    r0 = np.clip(np.floor(r).astype(np.int32), 0, dim - 2)
-    g0 = np.clip(np.floor(g).astype(np.int32), 0, dim - 2)
-    b0 = np.clip(np.floor(b).astype(np.int32), 0, dim - 2)
+    for y0 in range(0, h, chunk_rows):
+        y1 = min(y0 + chunk_rows, h)
+        strip = np.clip(img_rgb[y0:y1], 0.0, 1.0) * scale
 
-    r1 = r0 + 1
-    g1 = g0 + 1
-    b1 = b0 + 1
+        r = strip[..., 0]
+        g = strip[..., 1]
+        b = strip[..., 2]
 
-    dr = (r - r0)[..., None]
-    dg = (g - g0)[..., None]
-    db = (b - b0)[..., None]
+        r0 = np.clip(np.floor(r).astype(np.int32), 0, dim - 2)
+        g0 = np.clip(np.floor(g).astype(np.int32), 0, dim - 2)
+        b0 = np.clip(np.floor(b).astype(np.int32), 0, dim - 2)
+        r1, g1, b1 = r0 + 1, g0 + 1, b0 + 1
 
-    lut_t = np.transpose(lut, (1, 2, 3, 0))
+        dr = (r - r0)[..., None]
+        dg = (g - g0)[..., None]
+        db = (b - b0)[..., None]
 
-    c000 = lut_t[r0, g0, b0]
-    c001 = lut_t[r0, g0, b1]
-    c010 = lut_t[r0, g1, b0]
-    c011 = lut_t[r0, g1, b1]
-    c100 = lut_t[r1, g0, b0]
-    c101 = lut_t[r1, g0, b1]
-    c110 = lut_t[r1, g1, b0]
-    c111 = lut_t[r1, g1, b1]
+        c00 = lut_t[r0, g0, b0] * (1.0 - db) + lut_t[r0, g0, b1] * db
+        c01 = lut_t[r0, g1, b0] * (1.0 - db) + lut_t[r0, g1, b1] * db
+        c10 = lut_t[r1, g0, b0] * (1.0 - db) + lut_t[r1, g0, b1] * db
+        c11 = lut_t[r1, g1, b0] * (1.0 - db) + lut_t[r1, g1, b1] * db
 
-    c00 = c000 * (1.0 - db) + c001 * db
-    c01 = c010 * (1.0 - db) + c011 * db
-    c10 = c100 * (1.0 - db) + c101 * db
-    c11 = c110 * (1.0 - db) + c111 * db
+        c0 = c00 * (1.0 - dg) + c01 * dg
+        c1 = c10 * (1.0 - dg) + c11 * dg
 
-    c0 = c00 * (1.0 - dg) + c01 * dg
-    c1 = c10 * (1.0 - dg) + c11 * dg
+        out[y0:y1] = np.clip(c0 * (1.0 - dr) + c1 * dr, 0.0, 1.0)
 
-    out = c0 * (1.0 - dr) + c1 * dr
-    return np.clip(out, 0.0, 1.0).astype(np.float32)
+    return out
 
 
 class ContentAdaptiveWeightPredictor:
@@ -1230,7 +1220,7 @@ def encode_rgb_to_base64_jpeg(img_rgb: np.ndarray, quality: int = 92) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def decode_image_bytes_to_rgb(raw_bytes: bytes, max_side: Optional[int] = 1600) -> np.ndarray:
+def decode_image_bytes_to_rgb(raw_bytes: bytes, max_side: Optional[int] = 1080) -> np.ndarray:
     """讀取上傳影像位元組，修正 EXIF 方向並轉換為正規化 float32 RGB [0, 1]"""
     pil_img = Image.open(io.BytesIO(raw_bytes))
     pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
@@ -1299,7 +1289,7 @@ def _handle_develop_payload(
 
     if image_b64:
         raw_bytes = base64.b64decode(str(image_b64))
-        src_rgb = decode_image_bytes_to_rgb(raw_bytes, max_side=1600)
+        src_rgb = decode_image_bytes_to_rgb(raw_bytes, max_side=1080)
         orig_b64 = encode_rgb_to_base64_jpeg(src_rgb)
     else:
         src_rgb = default_rgb
@@ -1332,7 +1322,7 @@ def _handle_blind_test_payload(
     image_b64 = payload.get("image_b64")
     if image_b64:
         raw_bytes = base64.b64decode(str(image_b64))
-        src_rgb = decode_image_bytes_to_rgb(raw_bytes, max_side=1200)
+        src_rgb = decode_image_bytes_to_rgb(raw_bytes, max_side=960)
         orig_b64 = encode_rgb_to_base64_jpeg(src_rgb)
     else:
         src_rgb = default_rgb
